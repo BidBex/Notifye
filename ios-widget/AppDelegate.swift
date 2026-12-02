@@ -22,6 +22,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     func applicationDidEnterBackground(_ application: UIApplication) {
         NotifyeBackgroundCheck.markSeen()
         NotifyeBackgroundCheck.schedule()
+        NotifyeLiveListener.shared.appWillResignActive() // safety net if it didn't start earlier
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {

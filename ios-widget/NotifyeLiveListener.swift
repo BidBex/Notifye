@@ -80,7 +80,11 @@ final class NotifyeLiveListener: NSObject, URLSessionDataDelegate {
     /// The app came back on screen: make sure the connection and keep-alive are healthy.
     func appBecameActive() {
         // On screen the app is awake anyway; pause the silent sound to save battery.
-        DispatchQueue.main.async { self.player?.pause() }
+        DispatchQueue.main.async {
+            self.player?.pause()
+            self.stopWatchdog()
+            self.endBgTask()
+        }
         if topic.isEmpty { return }
         start()
         queue.async {
@@ -172,44 +176,125 @@ final class NotifyeLiveListener: NSObject, URLSessionDataDelegate {
     }
 
     // MARK: Background keep-alive (silent audio)
+    //
+    // iOS keeps Notifye running in the background only while its (silent) sound is playing. Anything
+    // that stops the sound (a call, Siri, an alarm, a video in another app, headphones unplugged, the
+    // audio system restarting) lets iOS suspend the app and later kill it for memory. The old code
+    // only restarted on "interruption ended", which iOS often never sends, so the app died after a
+    // while. Now: every known stop is handled, and a watchdog restarts the sound if it stopped anyway.
 
-    private func startKeepAlive() {
-        guard !topic.isEmpty else { return }
+    private var observersAdded = false
+    private var watchdog: Timer?
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
+
+    private func activateSession() {
         let audio = AVAudioSession.sharedInstance()
         try? audio.setCategory(.playback, options: [.mixWithOthers])
         try? audio.setActive(true)
+    }
+
+    private func startKeepAlive() {
+        guard !topic.isEmpty else { return }
+        activateSession()
         if player == nil {
             player = try? AVAudioPlayer(data: Self.silentWav())
             player?.numberOfLoops = -1
-            player?.volume = 0
+            player?.volume = 0.01 // the samples are silent; a non-zero volume keeps the stream "live"
+            player?.prepareToPlay()
         }
-        player?.play()
-        NotificationCenter.default.removeObserver(self, name: AVAudioSession.interruptionNotification, object: nil)
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(audioInterrupted(_:)),
-            name: AVAudioSession.interruptionNotification, object: nil
-        )
+        if player?.isPlaying != true { player?.play() }
+        addObserversOnce()
+        startWatchdog()
     }
 
     private func stopKeepAlive() {
         player?.stop()
-        NotificationCenter.default.removeObserver(self, name: AVAudioSession.interruptionNotification, object: nil)
+        stopWatchdog()
     }
 
-    /// Phone calls, Siri, alarms pause the silent sound; restart it afterwards.
+    private func addObserversOnce() {
+        guard !observersAdded else { return }
+        observersAdded = true
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(audioInterrupted(_:)), name: AVAudioSession.interruptionNotification, object: nil)
+        nc.addObserver(self, selector: #selector(mediaServicesReset), name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+        nc.addObserver(self, selector: #selector(routeChanged), name: AVAudioSession.routeChangeNotification, object: nil)
+    }
+
+    private var inBackground: Bool { UIApplication.shared.applicationState != .active }
+
+    /// Restarts the sound if it stopped, and the connection if it dropped (background only).
+    private func restartIfNeeded() {
+        guard !topic.isEmpty, inBackground else { return }
+        if player?.isPlaying != true {
+            activateSession()
+            player?.play()
+        }
+        queue.async {
+            if self.running, self.task == nil || self.task?.state == .completed || self.task?.state == .canceling {
+                self.connect()
+            }
+        }
+    }
+
+    private func startWatchdog() {
+        guard watchdog == nil else { return }
+        let t = Timer(timeInterval: 10, repeats: true) { [weak self] _ in self?.restartIfNeeded() }
+        t.tolerance = 5 // lets iOS batch the wake-ups (battery)
+        RunLoop.main.add(t, forMode: .common)
+        watchdog = t
+    }
+
+    private func stopWatchdog() {
+        watchdog?.invalidate()
+        watchdog = nil
+    }
+
+    /// While interrupted the app gets ~30 s of grace (background task) to win the sound back.
+    private func retryAfterInterruption() {
+        if bgTask == .invalid {
+            bgTask = UIApplication.shared.beginBackgroundTask(withName: "notifye-audio-retry") { [weak self] in
+                self?.endBgTask()
+            }
+        }
+        for delay in [0.5, 2.0, 5.0, 10.0, 20.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                self.restartIfNeeded()
+                if self.player?.isPlaying == true || delay == 20.0 { self.endBgTask() }
+            }
+        }
+    }
+
+    private func endBgTask() {
+        guard bgTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(bgTask)
+        bgTask = .invalid
+    }
+
+    /// Calls, Siri, alarms, other apps' audio: try to restart right away and keep retrying,
+    /// whether or not iOS reports that the interruption ended.
     @objc private func audioInterrupted(_ note: Notification) {
-        guard
-            let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-            AVAudioSession.InterruptionType(rawValue: raw) == .ended
-        else { return }
-        try? AVAudioSession.sharedInstance().setActive(true)
-        player?.play()
+        DispatchQueue.main.async { self.retryAfterInterruption() }
     }
 
-    /// One second of 8 kHz mono 16-bit silence as a WAV file.
+    /// The audio system restarted: all players are dead and must be recreated.
+    @objc private func mediaServicesReset() {
+        DispatchQueue.main.async {
+            self.player = nil
+            if self.inBackground { self.startKeepAlive() }
+        }
+    }
+
+    /// Headphones / Bluetooth disconnected can pause playback.
+    @objc private func routeChanged() {
+        DispatchQueue.main.async { self.restartIfNeeded() }
+    }
+
+    /// 10 seconds of 8 kHz mono 16-bit silence as a WAV file (longer loop = fewer wake-ups).
     private static func silentWav() -> Data {
         let sampleRate: UInt32 = 8000
-        let samples = Int(sampleRate)
+        let samples = Int(sampleRate) * 10
         var d = Data()
         func u32(_ v: UInt32) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 4)) }
         func u16(_ v: UInt16) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 2)) }

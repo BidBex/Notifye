@@ -38,6 +38,9 @@ enum NotifyeBackgroundCheck {
 
     private static func handle(_ task: BGAppRefreshTask) {
         schedule() // keep the chain going
+        // If iOS had shut Notifye down, this wake-up relaunched it in the background:
+        // restart the live listener + keep-alive so instant notifications come back.
+        DispatchQueue.main.async { NotifyeLiveListener.shared.start() }
         guard #available(iOS 15.0, *) else {
             task.setTaskCompleted(success: true)
             return
